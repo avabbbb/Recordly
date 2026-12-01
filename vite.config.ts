@@ -22,7 +22,7 @@ function rendererContentSecurityPolicy(mode: string): Plugin {
 			return [];
 		}
 	});
-	const loopback = "http://127.0.0.1:* http://localhost:*";
+	const loopback = "http://127.0.0.1:* http://localhost:* http://ipc.localhost https://ipc.localhost http://tauri.localhost https://tauri.localhost ipc: tauri:";
 	const cloud = [...new Set(["https://videos.recordly.dev", ...origins])].join(" ");
 	return {
 		name: "recordly-renderer-content-security-policy",

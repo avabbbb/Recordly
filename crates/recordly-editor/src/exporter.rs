@@ -3,7 +3,7 @@
 //! optimized 2-pass palette GIF, and SRT caption sidecar export.
 
 use anyhow::{Context, Result, bail};
-use recordly_core::hardware::detect_hardware;
+use recordly_core::hardware::{configure_background_command, detect_hardware};
 use recordly_core::project::{CaptionSegment, RecordlyProject};
 use recordly_core::specs::{
     ContainerFormat, ExportSpec, HardwareAccelPreference, resolve_dimensions,
@@ -297,6 +297,7 @@ fn export_smart_copy(
     container: ContainerFormat,
 ) -> Result<()> {
     let mut cmd = Command::new(ffmpeg);
+    configure_background_command(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
     if seg.source_start_ms > 0 {
         cmd.args(["-ss", &format!("{:.3}", seg.source_start_ms as f64 / 1000.0)]);
@@ -337,6 +338,7 @@ fn export_gif(
         "fps={fps},scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
     );
     let mut cmd = Command::new(ffmpeg);
+    configure_background_command(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
     if seg.source_start_ms > 0 {
         cmd.args(["-ss", &format!("{:.3}", seg.source_start_ms as f64 / 1000.0)]);
@@ -444,6 +446,7 @@ fn export_filtergraph(
     let bufsize = maxrate * 2;
 
     let mut cmd = Command::new(ffmpeg);
+    configure_background_command(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(source)
         .args(["-filter_complex", &filter_complex, "-map", "[vout]"]);

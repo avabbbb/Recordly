@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use recordly_cache::TieredCacheManager;
-use recordly_core::hardware::find_binary;
+use recordly_core::hardware::{configure_background_command, find_binary};
 use std::path::Path;
 use std::process::Command;
 
@@ -46,7 +46,8 @@ pub fn decode_preview_frame_cached(
     let sec = format!("{:.3}", (source_ms as f64) / 1000.0);
     let scale = format!("scale='min({max_width},iw)':-2:flags=fast_bilinear");
 
-    let out = Command::new(&ffmpeg)
+    let mut cmd = Command::new(&ffmpeg);
+    configure_background_command(&mut cmd)
         .args([
             "-hide_banner",
             "-loglevel",
@@ -68,7 +69,8 @@ pub fn decode_preview_frame_cached(
             "-q:v",
             "6",
             "pipe:1",
-        ])
+        ]);
+    let out = cmd
         .output()
         .with_context(|| format!("failed to decode frame at {sec}s"))?;
 

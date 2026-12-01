@@ -3,7 +3,7 @@
 use crate::config::{ProxyCodec, ProxyOptions};
 use crate::probe::{MediaMetadata, probe_media};
 use anyhow::{Context, Result, bail};
-use recordly_core::hardware::detect_hardware;
+use recordly_core::hardware::{configure_background_command, detect_hardware};
 use recordly_core::specs::{ColorSpace, VideoCodec};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -136,6 +136,7 @@ pub fn transcode_proxy(
 
     let run_encode = |v_args: &[String]| -> Result<()> {
         let mut cmd = Command::new(ffmpeg);
+        configure_background_command(&mut cmd);
         cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
             .arg(source_path)
             .args(["-vf", &scale_filter, "-g", gop, "-keyint_min", gop, "-sc_threshold", "0"])

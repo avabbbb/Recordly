@@ -6,8 +6,10 @@ import { I18nProvider } from "./contexts/I18nContext.tsx";
 import { ThemeProvider } from "./contexts/ThemeContext.tsx";
 import { installFeedbackDiagnostics } from "./lib/feedback/diagnostics";
 import { installPointerFocusGuard } from "./lib/pointerFocus";
+import { installTauriElectronBridge } from "./lib/tauriBridge";
 import "./index.css";
 
+installTauriElectronBridge();
 installFeedbackDiagnostics();
 const removePointerFocusGuard = installPointerFocusGuard();
 import.meta.hot?.dispose(removePointerFocusGuard);

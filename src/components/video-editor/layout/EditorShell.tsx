@@ -43,6 +43,7 @@ import { EditorPreviewPanel } from "./EditorPreviewPanel";
 import { EditorSidebar } from "./EditorSidebar";
 import { EditorTimelinePanel } from "./EditorTimelinePanel";
 import { ProjectLoadError } from "./ProjectLoadError";
+import { RustProDock } from "@/components/rust-studio/RustProDock";
 
 type Props = {
 	t: ReturnType<typeof useI18n>["t"];
@@ -626,6 +627,20 @@ export function EditorShell(props: Props) {
 			/>
 			{editorDialogs}
 			{onboarding}
+			<RustProDock
+				currentVideoSourcePath={project.videoSourcePath}
+				currentVideoUrl={project.videoPath}
+				onOpenRecordedProject={async (projectPath) => {
+					await projectController.openActions.handleOpenProjectFromLibrary(projectPath);
+					project.setProjectBrowserOpen(false);
+				}}
+				onSwapPreviewVideoUrl={(newUrl) => {
+					project.setVideoPath(newUrl);
+				}}
+				onRefreshLibrary={async () => {
+					await projectController.refreshProjectLibrary();
+				}}
+			/>
 			<Toaster className="pointer-events-auto" />
 		</>
 	);

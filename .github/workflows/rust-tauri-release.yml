@@ -72,6 +72,21 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Setup Node.js for Recordly 2.0 React UI build
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install frontend dependencies & build Recordly 2.0 UI (renderer-only)
+        shell: bash
+        env:
+          RECORDLY_RENDERER_ONLY: "1"
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: |
+          npm ci --ignore-scripts
+          npx vite build --mode ui
+
       - name: Build Recordly Agent CLI / MCP binary (release)
         run: cargo build --release -p recordly-cli
 

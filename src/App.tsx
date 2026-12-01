@@ -5,6 +5,7 @@ import { HomeLoadingSkeleton } from "./components/video-editor/dashboard/HomeLoa
 import { EditorLoadingSkeleton } from "./components/video-editor/layout/EditorLoadingSkeleton";
 import { useI18n } from "./contexts/I18nContext";
 import { getStartupView } from "./lib/startupView";
+import { isTauriRuntime } from "./lib/tauriBridge";
 
 const HudWindow = lazy(() => import("./components/launch/HudWindow"));
 const SourceSelector = lazy(() =>
@@ -30,7 +31,9 @@ const PermissionAccessoryWindow = lazy(() => import("./components/auth/Permissio
 
 export default function App() {
 	const [windowType] = useState(
-		() => new URLSearchParams(window.location.search).get("windowType") || "",
+		() =>
+			new URLSearchParams(window.location.search).get("windowType") ||
+			(isTauriRuntime() ? "editor" : ""),
 	);
 	const { t } = useI18n();
 

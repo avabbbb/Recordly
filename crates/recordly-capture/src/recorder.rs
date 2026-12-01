@@ -1,21 +1,33 @@
 //! Hardware-accelerated, memory-bounded, CapCut/剪映-spec native screen recorder.
+//!
+//! Uses a resilient capture & encoder cascade on Windows:
+//! 1. DXGI Desktop Duplication GPU capture (`ddagrab`) + hardware GPU encoder (NVENC/QSV/AMF)
+//! 2. Wallclock-paced GDI capture (`gdigrab` with `-use_wallclock_as_timestamps 1 -fps_mode cfr`
+//!    and safe >=128M raw BGRA input queue) + hardware GPU encoder
+//! 3. Wallclock-paced GDI capture + software encoder (`libx264` ultrafast)
+//!
+//! Includes live startup verification (450ms liveness check + stderr capture) and zero-console-flash
+//! process creation (`CREATE_NO_WINDOW`) on Windows.
 
 use crate::cursor::CursorTelemetryRecorder;
 use anyhow::{Context, Result, bail};
-use recordly_core::hardware::detect_hardware;
+use parking_lot::Mutex;
+use recordly_core::hardware::{configure_background_command, detect_hardware};
 use recordly_core::recording_budget::{RecordingBudgetConfig, ResolvedRecordingPlan};
-use recordly_core::specs::{ContainerFormat, RecordingSpec};
+use recordly_core::specs::{ContainerFormat, HardwareAccelPreference, RecordingSpec};
 use recordly_core::telemetry::{MemorySnapshot, sample_process_memory};
 use recordly_proxy::{MediaMetadata, probe_media};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum CaptureTarget {
-    /// Primary desktop display (uses DXGI ddagrab or gdigrab on Windows).
+    /// Primary desktop display (prefers DXGI GPU `ddagrab`, falls back to wallclock `gdigrab`).
     PrimaryScreen,
     /// Specific screen region in physical pixels.
     Region {
@@ -61,6 +73,7 @@ pub struct RecordingResult {
     pub cursor_telemetry_path: Option<String>,
     pub cursor_sample_count: usize,
     pub plan: ResolvedRecordingPlan,
+    pub capture_backend: String,
     pub encoder_used: String,
     pub is_hardware_encoded: bool,
     pub metadata: MediaMetadata,
@@ -73,13 +86,15 @@ pub struct RecordingResult {
 /// Active interactive recording session handle (supports graceful stop + moov finalization).
 pub struct ActiveRecordingSession {
     child: Child,
+    stderr_buf: Arc<Mutex<String>>,
     output_path: PathBuf,
     cursor_recorder: Option<CursorTelemetryRecorder>,
     cursor_path: Option<PathBuf>,
     plan: ResolvedRecordingPlan,
+    capture_backend: String,
     encoder_used: String,
     is_hardware: bool,
-    started_at: std::time::Instant,
+    started_at: Instant,
 }
 
 impl ActiveRecordingSession {
@@ -91,13 +106,38 @@ impl ActiveRecordingSession {
         &self.encoder_used
     }
 
+    pub fn capture_backend(&self) -> &str {
+        &self.capture_backend
+    }
+
+    pub fn elapsed_sec(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64()
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Gracefully stops FFmpeg by sending `'q'` on stdin so MP4/MOV/MKV headers finalize cleanly.
     pub fn stop(mut self) -> Result<RecordingResult> {
         if let Some(mut stdin) = self.child.stdin.take() {
             let _ = stdin.write_all(b"q\n");
             let _ = stdin.flush();
         }
-        let status = self.child.wait().context("failed waiting for recorder exit")?;
+
+        // Wait up to 10 seconds for FFmpeg to flush encoder and write MP4 faststart moov atom
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            match self.child.try_wait()? {
+                Some(st) => break st,
+                None if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    break self.child.wait()?;
+                }
+                None => std::thread::sleep(Duration::from_millis(40)),
+            }
+        };
+
         let elapsed_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
 
         let (cursor_path_str, sample_count) = if let Some(cr) = self.cursor_recorder.take() {
@@ -113,8 +153,15 @@ impl ActiveRecordingSession {
             (None, 0)
         };
 
-        if !status.success() && !self.output_path.is_file() {
-            bail!("recording process failed with exit status {status}");
+        let file_len = std::fs::metadata(&self.output_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if file_len == 0 {
+            let err_log = self.stderr_buf.lock().clone();
+            bail!(
+                "recording produced an empty/missing file (exit={status}): {}",
+                err_log.trim()
+            );
         }
 
         finalize_result(
@@ -122,6 +169,7 @@ impl ActiveRecordingSession {
             cursor_path_str,
             sample_count,
             self.plan,
+            self.capture_backend,
             self.encoder_used,
             self.is_hardware,
             elapsed_ms,
@@ -156,15 +204,19 @@ pub fn build_recording_ffmpeg_args(
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
-        "error".into(),
+        "warning".into(),
         "-y".into(),
     ];
 
     let fps_str = plan.fps.to_string();
-    let rtbuf = format!("{}M", plan.ffmpeg_rtbufsize_mb);
-    let qsize = plan.ffmpeg_thread_queue_size.to_string();
+    // Raw 1080p BGRA frames from gdigrab are ~8.3 MB each; guarantee >= 128M rtbufsize so frames
+    // aren't immediately dropped under CPU load while keeping overall RAM tightly bounded.
+    let gdi_rtbuf = format!("{}M", plan.ffmpeg_rtbufsize_mb.max(128));
+    let qsize = plan.ffmpeg_thread_queue_size.max(128).to_string();
 
-    // Input video capture source with strict memory cap!
+    let mut using_ddagrab = false;
+
+    // Input video capture source
     match &opts.target {
         CaptureTarget::SyntheticTestPattern { width, height } => {
             args.extend([
@@ -177,23 +229,30 @@ pub fn build_recording_ffmpeg_args(
         CaptureTarget::PrimaryScreen => {
             if cfg!(windows) {
                 if use_ddagrab {
+                    using_ddagrab = true;
+                    // DXGI Desktop Duplication on GPU with dup_frames=1 keeps exact real-time CFR pacing!
                     args.extend([
-                        "-thread_queue_size".into(),
-                        qsize.clone(),
-                        "-filter_complex".into(),
+                        "-init_hw_device".into(),
+                        "d3d11va=d3d11".into(),
+                        "-filter_hw_device".into(),
+                        "d3d11".into(),
+                        "-f".into(),
+                        "lavfi".into(),
+                        "-i".into(),
                         format!(
-                            "ddagrab=framerate={fps_str}:draw_mouse={},hwdownload,format=bgra,scale={}:{}:flags=fast_bilinear,format={encoder_pix_fmt}",
-                            if opts.draw_mouse { 1 } else { 0 },
-                            plan.width,
-                            plan.height
+                            "ddagrab=framerate={fps_str}:draw_mouse={}:dup_frames=1,hwdownload,format=bgra",
+                            if opts.draw_mouse { 1 } else { 0 }
                         ),
                     ]);
                 } else {
+                    // Wallclock timestamps + CFR pacing ensures 12s recorded = exact 12.0s output!
                     args.extend([
                         "-thread_queue_size".into(),
                         qsize.clone(),
                         "-rtbufsize".into(),
-                        rtbuf.clone(),
+                        gdi_rtbuf.clone(),
+                        "-use_wallclock_as_timestamps".into(),
+                        "1".into(),
                         "-f".into(),
                         "gdigrab".into(),
                         "-framerate".into(),
@@ -223,7 +282,9 @@ pub fn build_recording_ffmpeg_args(
                 "-thread_queue_size".into(),
                 qsize.clone(),
                 "-rtbufsize".into(),
-                rtbuf.clone(),
+                gdi_rtbuf.clone(),
+                "-use_wallclock_as_timestamps".into(),
+                "1".into(),
                 "-f".into(),
                 "gdigrab".into(),
                 "-framerate".into(),
@@ -245,7 +306,9 @@ pub fn build_recording_ffmpeg_args(
                 "-thread_queue_size".into(),
                 qsize.clone(),
                 "-rtbufsize".into(),
-                rtbuf.clone(),
+                gdi_rtbuf.clone(),
+                "-use_wallclock_as_timestamps".into(),
+                "1".into(),
                 "-f".into(),
                 "gdigrab".into(),
                 "-framerate".into(),
@@ -265,7 +328,7 @@ pub fn build_recording_ffmpeg_args(
             "-thread_queue_size".into(),
             qsize,
             "-rtbufsize".into(),
-            "16M".into(),
+            "32M".into(),
             "-f".into(),
             "dshow".into(),
             "-i".into(),
@@ -277,24 +340,26 @@ pub fn build_recording_ffmpeg_args(
         args.extend(["-t".into(), format!("{dur:.3}")]);
     }
 
-    // Scaling + color space alignment (when not already handled by ddagrab filter_complex)
-    let using_ddagrab_fc = matches!(opts.target, CaptureTarget::PrimaryScreen)
-        && cfg!(windows)
-        && use_ddagrab;
-    if !using_ddagrab_fc {
-        args.extend([
-            "-vf".into(),
-            format!(
-                "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=black",
-                plan.width, plan.height, plan.width, plan.height
-            ),
-            "-pix_fmt".into(),
-            encoder_pix_fmt.into(),
-        ]);
-    }
+    // Scaling + pixel format conversion
+    args.extend([
+        "-vf".into(),
+        format!(
+            "scale={}:{}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=black,format={encoder_pix_fmt}",
+            plan.width, plan.height, plan.width, plan.height
+        ),
+    ]);
 
-    // Video codec + CapCut bitrate/VBV/GOP budget enforcement!
+    // Constant frame rate pacing guarantees recorded duration matches real wall-clock time!
+    if !matches!(opts.target, CaptureTarget::SyntheticTestPattern { .. }) {
+        args.extend(["-fps_mode".into(), "cfr".into()]);
+    }
+    let _ = using_ddagrab;
+
+    // Video codec + CapCut bitrate/VBV/GOP budget enforcement with zero B-frame lag!
     let gop_str = plan.gop_frames.to_string();
+    let is_nvenc = ffmpeg_encoder.ends_with("_nvenc");
+    let is_sw_x26x = ffmpeg_encoder == "libx264" || ffmpeg_encoder == "libx265";
+
     args.extend([
         "-c:v".into(),
         ffmpeg_encoder.into(),
@@ -302,9 +367,7 @@ pub fn build_recording_ffmpeg_args(
         fps_str,
         "-g".into(),
         gop_str.clone(),
-        "-keyint_min".into(),
-        gop_str,
-        "-sc_threshold".into(),
+        "-bf".into(),
         "0".into(),
         "-b:v".into(),
         format!("{}k", plan.video_bitrate_kbps),
@@ -313,6 +376,17 @@ pub fn build_recording_ffmpeg_args(
         "-bufsize".into(),
         format!("{}k", plan.vbv_bufsize_kbps),
     ]);
+
+    if is_sw_x26x {
+        args.extend([
+            "-keyint_min".into(),
+            gop_str,
+            "-sc_threshold".into(),
+            "0".into(),
+        ]);
+    } else if is_nvenc {
+        args.extend(["-rc".into(), "vbr".into(), "-zerolatency".into(), "1".into()]);
+    }
 
     args.extend(encoder_extra_args.iter().cloned());
     for c_arg in opts.spec.color_space.ffmpeg_color_args() {
@@ -353,7 +427,52 @@ pub fn build_recording_ffmpeg_args(
     args
 }
 
-/// Starts an interactive recording session that can be stopped via `ActiveRecordingSession::stop()`.
+/// Spawns FFmpeg with a background stderr drainer and verifies it stays alive for 450ms.
+fn spawn_verified_ffmpeg(
+    ffmpeg: &Path,
+    args: &[String],
+) -> Result<(Child, Arc<Mutex<String>>)> {
+    let mut cmd = Command::new(ffmpeg);
+    configure_background_command(&mut cmd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().context("failed to spawn ffmpeg recorder")?;
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let sink = stderr_buf.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                let mut g = sink.lock();
+                if g.len() < 16_384 {
+                    g.push_str(&text);
+                }
+            }
+        });
+    }
+
+    // Verify FFmpeg did not immediately crash (e.g. ddagrab adapter mismatch or NVENC reject)
+    for _ in 0..9 {
+        std::thread::sleep(Duration::from_millis(50));
+        if let Some(status) = child.try_wait()? {
+            std::thread::sleep(Duration::from_millis(30));
+            let err = stderr_buf.lock().clone();
+            bail!("ffmpeg exited immediately ({status}): {}", err.trim());
+        }
+    }
+
+    Ok((child, stderr_buf))
+}
+
+/// Starts an interactive recording session with automatic GPU (`ddagrab` -> `gdigrab`) and
+/// encoder (`NVENC/QSV` -> `libx264`) fallback + 450ms live startup verification!
 pub fn start_recording(opts: RecordingStartOptions) -> Result<ActiveRecordingSession> {
     let hw = detect_hardware();
     let ffmpeg = hw
@@ -380,53 +499,77 @@ pub fn start_recording(opts: RecordingStartOptions) -> Result<ActiveRecordingSes
     };
 
     let plan = ResolvedRecordingPlan::solve(&opts.spec, opts.budget.as_ref(), src_w, src_h);
-    let enc = hw.resolve_encoder(
+    let primary_enc = hw.resolve_encoder(
         opts.spec.video_codec,
         opts.spec.hardware_accel,
         opts.spec.color_space,
     );
-
-    // Prefer reliable gdigrab by default on multi-GPU laptops where ddagrab adapter mismatch can occur
-    let args = build_recording_ffmpeg_args(
-        &opts,
-        &plan,
-        &enc.ffmpeg_encoder,
-        &enc.pixel_format,
-        &enc.extra_args,
-        false,
+    let sw_enc = hw.resolve_encoder(
+        opts.spec.video_codec,
+        HardwareAccelPreference::Software,
+        opts.spec.color_space,
     );
 
-    let child = Command::new(ffmpeg)
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to spawn ffmpeg recorder ({})", enc.ffmpeg_encoder))?;
+    let can_ddagrab = cfg!(windows)
+        && hw.has_ddagrab
+        && matches!(opts.target, CaptureTarget::PrimaryScreen);
 
-    let (cursor_recorder, cursor_path) = if opts.capture_cursor_telemetry {
-        let cp = opts.output_path.with_extension("cursor.json");
-        (
-            Some(CursorTelemetryRecorder::start(ox, oy, src_w, src_h, 60)),
-            Some(cp),
-        )
-    } else {
-        (None, None)
-    };
+    let mut attempts: Vec<(&str, bool, &recordly_core::ResolvedEncoder)> = Vec::new();
+    if can_ddagrab {
+        attempts.push(("ddagrab-dxgi", true, &primary_enc));
+    }
+    attempts.push(("gdigrab-wallclock", false, &primary_enc));
+    if primary_enc.is_hardware {
+        if can_ddagrab {
+            attempts.push(("ddagrab-dxgi-sw", true, &sw_enc));
+        }
+        attempts.push(("gdigrab-wallclock-sw", false, &sw_enc));
+    }
 
-    Ok(ActiveRecordingSession {
-        child,
-        output_path: opts.output_path,
-        cursor_recorder,
-        cursor_path,
-        plan,
-        encoder_used: enc.ffmpeg_encoder,
-        is_hardware: enc.is_hardware,
-        started_at: std::time::Instant::now(),
-    })
+    let mut errors = Vec::new();
+    for (backend_name, use_dda, enc) in attempts {
+        let args = build_recording_ffmpeg_args(
+            &opts,
+            &plan,
+            &enc.ffmpeg_encoder,
+            &enc.pixel_format,
+            &enc.extra_args,
+            use_dda,
+        );
+        match spawn_verified_ffmpeg(ffmpeg, &args) {
+            Ok((child, stderr_buf)) => {
+                let (cursor_recorder, cursor_path) = if opts.capture_cursor_telemetry {
+                    let cp = opts.output_path.with_extension("cursor.json");
+                    (
+                        Some(CursorTelemetryRecorder::start(ox, oy, src_w, src_h, 60)),
+                        Some(cp),
+                    )
+                } else {
+                    (None, None)
+                };
+                return Ok(ActiveRecordingSession {
+                    child,
+                    stderr_buf,
+                    output_path: opts.output_path,
+                    cursor_recorder,
+                    cursor_path,
+                    plan,
+                    capture_backend: backend_name.to_string(),
+                    encoder_used: enc.ffmpeg_encoder.clone(),
+                    is_hardware: enc.is_hardware,
+                    started_at: Instant::now(),
+                });
+            }
+            Err(e) => {
+                errors.push(format!("[{backend_name}/{}] {e}", enc.ffmpeg_encoder));
+            }
+        }
+    }
+
+    bail!("All recording backends failed:\n{}", errors.join("\n"))
 }
 
-/// Runs a fixed-duration recording to completion with automatic hardware -> software fallback.
+/// Runs a fixed-duration recording to completion with automatic capture & hardware -> software fallback.
 pub fn record_fixed_duration(mut opts: RecordingStartOptions) -> Result<RecordingResult> {
     if opts.duration_sec.is_none() {
         opts.duration_sec = Some(5.0);
@@ -461,6 +604,11 @@ pub fn record_fixed_duration(mut opts: RecordingStartOptions) -> Result<Recordin
         opts.spec.hardware_accel,
         opts.spec.color_space,
     );
+    let sw_enc = hw.resolve_encoder(
+        opts.spec.video_codec,
+        HardwareAccelPreference::Software,
+        opts.spec.color_space,
+    );
 
     let cursor_recorder = if opts.capture_cursor_telemetry {
         Some(CursorTelemetryRecorder::start(ox, oy, src_w, src_h, 60))
@@ -469,47 +617,58 @@ pub fn record_fixed_duration(mut opts: RecordingStartOptions) -> Result<Recordin
     };
 
     let timer = recordly_core::PerfTimer::start();
-    let primary_args = build_recording_ffmpeg_args(
-        &opts,
-        &plan,
-        &primary_enc.ffmpeg_encoder,
-        &primary_enc.pixel_format,
-        &primary_enc.extra_args,
-        false,
-    );
+    let can_ddagrab = cfg!(windows)
+        && hw.has_ddagrab
+        && matches!(opts.target, CaptureTarget::PrimaryScreen);
 
-    let out = Command::new(ffmpeg).args(&primary_args).output()?;
-    let (encoder_used, is_hardware) = if out.status.success() {
-        (primary_enc.ffmpeg_encoder, primary_enc.is_hardware)
-    } else if primary_enc.is_hardware {
-        // Automatic fallback to software encoder if GPU encoder session fails (e.g. driver limit / headless)
-        let sw = hw.resolve_encoder(
-            opts.spec.video_codec,
-            recordly_core::specs::HardwareAccelPreference::Software,
-            opts.spec.color_space,
-        );
-        let sw_args = build_recording_ffmpeg_args(
+    let mut attempts: Vec<(&str, bool, &recordly_core::ResolvedEncoder)> = Vec::new();
+    if can_ddagrab {
+        attempts.push(("ddagrab-dxgi", true, &primary_enc));
+    }
+    attempts.push(("gdigrab-wallclock", false, &primary_enc));
+    if primary_enc.is_hardware {
+        attempts.push(("gdigrab-wallclock-sw", false, &sw_enc));
+    }
+
+    let mut last_err = String::new();
+    let mut succeeded: Option<(String, String, bool)> = None;
+
+    for (backend_name, use_dda, enc) in attempts {
+        let args = build_recording_ffmpeg_args(
             &opts,
             &plan,
-            &sw.ffmpeg_encoder,
-            &sw.pixel_format,
-            &sw.extra_args,
-            false,
+            &enc.ffmpeg_encoder,
+            &enc.pixel_format,
+            &enc.extra_args,
+            use_dda,
         );
-        let sw_out = Command::new(ffmpeg).args(&sw_args).output()?;
-        if !sw_out.status.success() {
-            bail!(
-                "recording failed (hw: {}; sw: {})",
-                String::from_utf8_lossy(&out.stderr),
-                String::from_utf8_lossy(&sw_out.stderr)
-            );
+        let mut cmd = Command::new(ffmpeg);
+        configure_background_command(&mut cmd).args(&args);
+        let out = cmd.output()?;
+        if out.status.success()
+            && std::fs::metadata(&opts.output_path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
+        {
+            succeeded = Some((
+                backend_name.to_string(),
+                enc.ffmpeg_encoder.clone(),
+                enc.is_hardware,
+            ));
+            break;
         }
-        (format!("{} (fallback)", sw.ffmpeg_encoder), false)
-    } else {
-        bail!(
-            "recording failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        last_err.push_str(&format!(
+            "[{backend_name}/{}] {}\n",
+            enc.ffmpeg_encoder,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    let Some((capture_backend, encoder_used, is_hardware)) = succeeded else {
+        if let Some(cr) = cursor_recorder {
+            let _ = cr.stop_and_collect();
+        }
+        bail!("recording failed across all backends:\n{last_err}");
     };
 
     let elapsed_ms = timer.elapsed_ms();
@@ -528,17 +687,20 @@ pub fn record_fixed_duration(mut opts: RecordingStartOptions) -> Result<Recordin
         cursor_path_str,
         sample_count,
         plan,
+        capture_backend,
         encoder_used,
         is_hardware,
         elapsed_ms,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_result(
     output_path: &Path,
     cursor_telemetry_path: Option<String>,
     cursor_sample_count: usize,
     plan: ResolvedRecordingPlan,
+    capture_backend: String,
     encoder_used: String,
     is_hardware_encoded: bool,
     elapsed_ms: f64,
@@ -553,6 +715,7 @@ fn finalize_result(
         cursor_telemetry_path,
         cursor_sample_count,
         plan,
+        capture_backend,
         encoder_used,
         is_hardware_encoded,
         metadata,

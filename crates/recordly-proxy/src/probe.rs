@@ -1,7 +1,7 @@
 //! Fast FFprobe media metadata inspector.
 
 use anyhow::{Context, Result, bail};
-use recordly_core::hardware::find_binary;
+use recordly_core::hardware::{configure_background_command, find_binary};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
@@ -70,7 +70,8 @@ pub fn probe_media(path: impl AsRef<Path>) -> Result<MediaMetadata> {
     let ffprobe = find_binary("ffprobe", "RECORDLY_FFPROBE_PATH")
         .context("ffprobe binary not found in PATH or RECORDLY_FFPROBE_PATH")?;
 
-    let output = Command::new(&ffprobe)
+    let mut cmd = Command::new(&ffprobe);
+    configure_background_command(&mut cmd)
         .args([
             "-v",
             "quiet",
@@ -79,7 +80,8 @@ pub fn probe_media(path: impl AsRef<Path>) -> Result<MediaMetadata> {
             "-show_format",
             "-show_streams",
         ])
-        .arg(path)
+        .arg(path);
+    let output = cmd
         .output()
         .with_context(|| format!("failed to execute ffprobe on {}", path.display()))?;
 

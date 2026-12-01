@@ -3125,6 +3125,8 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "url",
+ "uuid",
 ]
 
 [[package]]

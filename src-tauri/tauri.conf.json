@@ -4,18 +4,19 @@
   "version": "2.1.0",
   "identifier": "com.recordly.rs.studio",
   "build": {
-    "frontendDist": "../tauri-ui"
+    "frontendDist": "../dist"
   },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
         "label": "main",
-        "title": "Recordly-RS — Rust + Tauri Studio",
-        "width": 1240,
-        "height": 800,
-        "minWidth": 960,
-        "minHeight": 640,
+        "title": "Recordly",
+        "url": "index.html?windowType=editor&startupView=home",
+        "width": 1360,
+        "height": 860,
+        "minWidth": 1000,
+        "minHeight": 680,
         "resizable": true,
         "center": true
       }

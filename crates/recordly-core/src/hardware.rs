@@ -34,6 +34,17 @@ pub struct ResolvedEncoder {
     pub extra_args: Vec<String>,
 }
 
+/// Applies `CREATE_NO_WINDOW` on Windows so spawned FFmpeg/FFprobe helpers never flash a console window.
+pub fn configure_background_command(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 pub fn find_binary(name: &str, env_override: &str) -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var(env_override) {
         let p = PathBuf::from(explicit);
@@ -87,10 +98,9 @@ pub fn detect_hardware() -> HardwareCapabilities {
     let mut has_ddagrab = false;
 
     if let Some(ffmpeg) = &ffmpeg_path {
-        if let Ok(out) = Command::new(ffmpeg)
-            .args(["-hide_banner", "-hwaccels"])
-            .output()
-        {
+        let mut c1 = Command::new(ffmpeg);
+        configure_background_command(&mut c1).args(["-hide_banner", "-hwaccels"]);
+        if let Ok(out) = c1.output() {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines().skip(1) {
                 let trimmed = line.trim();
@@ -100,10 +110,9 @@ pub fn detect_hardware() -> HardwareCapabilities {
             }
         }
 
-        if let Ok(out) = Command::new(ffmpeg)
-            .args(["-hide_banner", "-encoders"])
-            .output()
-        {
+        let mut c2 = Command::new(ffmpeg);
+        configure_background_command(&mut c2).args(["-hide_banner", "-encoders"]);
+        if let Ok(out) = c2.output() {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
                 let trimmed = line.trim();
@@ -117,10 +126,9 @@ pub fn detect_hardware() -> HardwareCapabilities {
             }
         }
 
-        if let Ok(out) = Command::new(ffmpeg)
-            .args(["-hide_banner", "-filters"])
-            .output()
-        {
+        let mut c3 = Command::new(ffmpeg);
+        configure_background_command(&mut c3).args(["-hide_banner", "-filters"]);
+        if let Ok(out) = c3.output() {
             let text = String::from_utf8_lossy(&out.stdout);
             has_ddagrab = text.contains("ddagrab");
         }
