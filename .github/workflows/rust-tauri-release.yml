@@ -86,6 +86,7 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npx vite build --mode ui
+          rm -f dist/auth/*.mp4 dist/auth/*.webm
 
       - name: Build Recordly Agent CLI / MCP binary (release)
         run: cargo build --release -p recordly-cli
@@ -123,7 +124,7 @@ jobs:
   publish-github-release:
     name: Publish GitHub Release
     needs: package-tauri-and-cli
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform artifacts
