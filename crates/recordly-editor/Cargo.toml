@@ -1,0 +1,22 @@
+[package]
+name = "recordly-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+image.workspace = true
+recordly-core.workspace = true
+recordly-cache.workspace = true
+recordly-proxy.workspace = true
+recordly-snip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

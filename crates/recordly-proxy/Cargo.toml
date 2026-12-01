@@ -1,0 +1,18 @@
+[package]
+name = "recordly-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+blake3.workspace = true
+tracing.workspace = true
+recordly-core.workspace = true
+recordly-cache.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

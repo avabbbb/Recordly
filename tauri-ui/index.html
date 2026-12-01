@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Recordly-RS · Rust + Tauri Studio</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-bolt">⚡</span>
+      <span class="brand-name">Recordly-RS</span>
+      <span class="badge badge-accent">Rust + Tauri v2</span>
+    </div>
+    <nav class="tabs">
+      <button class="tab active" data-tab="recorder">🎥 录制 (剪映规格)</button>
+      <button class="tab" data-tab="snip">✂ 截图贴图 (Snipaste)</button>
+      <button class="tab" data-tab="editor">🎞 编辑器 (素材代理)</button>
+      <button class="tab" data-tab="storage">☁ 缓存 · 分布式存储 · Agent</button>
+    </nav>
+    <div class="telemetry">
+      <span id="gpu-badge" class="badge">检测中...</span>
+      <span id="ram-badge" class="badge badge-ok">RAM: -- MB</span>
+    </div>
+  </header>
+
+  <main class="content">
+    <!-- TAB 1: CapCut-Aligned Recorder -->
+    <section id="tab-recorder" class="panel active">
+      <div class="section-head">
+        <h2>剪映最新版对齐录制器 · 内存上限与可控码率</h2>
+        <p>设定录制内存上限 (MB)、每分钟体积 / 精确码率与 1 秒关键帧 GOP，告别超大难剪的录像文件。</p>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>1. 剪映预设与视频规格</h3>
+          <label class="field">
+            <span>剪映预设</span>
+            <select id="rec-preset"></select>
+          </label>
+          <div class="row-2">
+            <label class="field">
+              <span>分辨率</span>
+              <select id="rec-res">
+                <option value="p720">720P</option>
+                <option value="p1080" selected>1080P</option>
+                <option value="qhd2-k">2K (1440P)</option>
+                <option value="uhd4-k">4K (2160P)</option>
+                <option value="source">原始分辨率</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>画面比例</span>
+              <select id="rec-aspect">
+                <option value="original" selected>原始比例</option>
+                <option value="landscape16x9">16:9 横屏</option>
+                <option value="vertical9x16">9:16 抖音/视频号</option>
+                <option value="portrait3x4">3:4 小红书</option>
+                <option value="square1x1">1:1 方形</option>
+                <option value="ultrawide21x9">21:9 电影宽屏</option>
+              </select>
+            </label>
+          </div>
+          <div class="row-3">
+            <label class="field">
+              <span>帧率 FPS</span>
+              <select id="rec-fps">
+                <option value="24">24 FPS</option>
+                <option value="25">25 FPS</option>
+                <option value="30" selected>30 FPS</option>
+                <option value="50">50 FPS</option>
+                <option value="60">60 FPS</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>视频编码</span>
+              <select id="rec-codec">
+                <option value="h264">H.264 (AVC)</option>
+                <option value="hevc" selected>HEVC (H.265)</option>
+                <option value="av1">AV1</option>
+                <option value="pro-res422">ProRes 422</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>色彩空间</span>
+              <select id="rec-color">
+                <option value="sdr-rec709" selected>SDR Rec.709</option>
+                <option value="hdr10-pq">HDR10 PQ</option>
+                <option value="hdr-hlg">HDR HLG</option>
+              </select>
+            </label>
+          </div>
+          <div class="row-2">
+            <label class="field">
+              <span>封装格式</span>
+              <select id="rec-container">
+                <option value="mp4" selected>MP4 (FastStart)</option>
+                <option value="mov">MOV</option>
+                <option value="mkv">MKV</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>硬件加速</span>
+              <select id="rec-hw">
+                <option value="auto" selected>自动 (NVENC/QSV/AMF)</option>
+                <option value="nvenc">NVIDIA NVENC</option>
+                <option value="qsv">Intel QSV</option>
+                <option value="amf">AMD AMF</option>
+                <option value="software">CPU 软件编码</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>2. 录制内存大小与码率预算控制</h3>
+          <label class="field">
+            <span>录制内存硬上限: <strong id="rec-mem-val">48 MB</strong></span>
+            <input id="rec-mem" type="range" min="16" max="512" step="8" value="48" />
+          </label>
+          <label class="checkbox-row">
+            <input id="rec-use-kbps" type="checkbox" />
+            <span>手动指定精确视频码率 (kbps)</span>
+          </label>
+          <label id="rec-mbmin-wrap" class="field">
+            <span>目标每分钟体积: <strong id="rec-mbmin-val">25 MB/min</strong></span>
+            <input id="rec-mbmin" type="range" min="5" max="240" step="5" value="25" />
+          </label>
+          <label id="rec-kbps-wrap" class="field hidden">
+            <span>精确视频码率: <strong id="rec-kbps-val">3500 kbps</strong></span>
+            <input id="rec-kbps" type="range" min="500" max="50000" step="250" value="3500" />
+          </label>
+          <label class="field">
+            <span>关键帧间隔 GOP (越小剪辑拖动越丝滑): <strong id="rec-gop-val">1.0 s</strong></span>
+            <input id="rec-gop" type="range" min="0.5" max="5.0" step="0.5" value="1.0" />
+          </label>
+
+          <div id="rec-plan-box" class="info-box">正在核算录制预算...</div>
+
+          <div class="btn-row">
+            <button id="btn-rec-start" class="btn btn-danger">● 开始录制屏幕</button>
+            <button id="btn-rec-stop" class="btn btn-secondary hidden">■ 停止并保存</button>
+          </div>
+          <div id="rec-result" class="status-text"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Snipaste Suite -->
+    <section id="tab-snip" class="panel">
+      <div class="section-head">
+        <h2>Snipaste 全套截图 · 窗口识别 · 取色器 · 矢量标注 · 原生置顶贴图</h2>
+      </div>
+      <div class="toolbar">
+        <button id="btn-snip-primary" class="btn btn-primary">📷 截取主屏</button>
+        <button id="btn-snip-full" class="btn">🖥 全部多屏</button>
+        <button id="btn-snip-windows" class="btn">🪟 刷新窗口列表</button>
+        <button id="btn-snip-clip-pin" class="btn">📋 剪贴板贴图 (F3)</button>
+        <span class="sep"></span>
+        <button id="btn-snip-pin" class="btn btn-accent">📌 原生置顶贴图</button>
+        <button id="btn-snip-copy" class="btn">📋 复制高清图</button>
+        <button id="btn-snip-save" class="btn">💾 保存 PNG</button>
+      </div>
+      <div id="snip-windows-bar" class="chip-bar"></div>
+      <div class="toolbar toolbar-secondary">
+        <div class="tool-group" id="snip-tools">
+          <button class="chip active" data-tool="arrow">➡ 箭头</button>
+          <button class="chip" data-tool="rectangle">⬜ 矩形</button>
+          <button class="chip" data-tool="ellipse">⭕ 椭圆</button>
+          <button class="chip" data-tool="line">╱ 直线</button>
+          <button class="chip" data-tool="pencil">✏ 画笔</button>
+          <button class="chip" data-tool="marker">🖍 荧光笔</button>
+          <button class="chip" data-tool="mosaic">▦ 马赛克</button>
+          <button class="chip" data-tool="gaussian-blur">💧 模糊</button>
+          <button class="chip" data-tool="text">T 文字</button>
+          <button class="chip" data-tool="numbered-step">① 序号</button>
+          <button class="chip" data-tool="eraser">🧹 橡皮擦</button>
+          <button class="chip" data-tool="picker">🎯 取色</button>
+        </div>
+        <input id="snip-color" type="color" value="#ef4444" title="标注颜色" />
+        <input id="snip-stroke" type="number" min="1" max="24" value="4" class="small-input" title="线条粗细" />
+        <input id="snip-text" type="text" value="NOTE" class="text-input" placeholder="标注文字" />
+        <button id="btn-snip-undo" class="btn btn-sm">↩ 撤销</button>
+        <button id="btn-snip-redo" class="btn btn-sm">↪ 重做</button>
+        <label class="inline-field">贴图透明 <input id="snip-pin-opacity" type="range" min="0.2" max="1" step="0.05" value="1" /></label>
+        <label class="checkbox-row"><input id="snip-pin-through" type="checkbox" /> 鼠标穿透</label>
+      </div>
+      <div id="snip-status" class="status-text">点击「📷 截取主屏」或在上方选择窗口开始 Snipaste 截图工作流。</div>
+      <div id="snip-color-readout" class="color-readout hidden"></div>
+      <div class="canvas-stage">
+        <canvas id="snip-canvas"></canvas>
+      </div>
+    </section>
+
+    <!-- TAB 3: Ultra-Low-Memory Proxy Video Editor -->
+    <section id="tab-editor" class="panel">
+      <div class="section-head">
+        <h2>超低内存 Rust 视频编辑器 · 素材代理 + 剪映全规格导出</h2>
+      </div>
+      <div class="toolbar">
+        <input id="ed-video-path" type="text" class="wide-input" placeholder="输入本地 MP4/MOV/MKV 视频路径，或从录制页一键打开..." />
+        <button id="btn-ed-open" class="btn btn-primary">📂 加载视频</button>
+        <select id="ed-proxy-quality">
+          <option value="360p">360P 极速代理</option>
+          <option value="540p" selected>540P 剪辑推荐代理</option>
+          <option value="720p">720P 清晰代理</option>
+          <option value="1080p">1080P 高清代理</option>
+        </select>
+        <label class="checkbox-row"><input id="ed-proxy-intra" type="checkbox" /> All-Intra 全帧内</label>
+        <button id="btn-ed-gen-proxy" class="btn btn-accent">⚡ 生成并切换代理</button>
+        <label class="checkbox-row"><input id="ed-use-proxy" type="checkbox" checked /> 预览用代理(导出自动换原片)</label>
+      </div>
+      <div id="ed-status" class="status-text">尚未加载视频。</div>
+
+      <div class="editor-grid">
+        <div class="card preview-card">
+          <img id="ed-preview-img" class="preview-img" alt="视频预览帧" />
+          <div id="ed-preview-meta" class="meta-line">L1 RAM 帧缓存限额: 16 MB | L2 NVMe mmap 缓存就绪</div>
+          <input id="ed-playhead" type="range" min="0" max="1000" value="0" class="timeline-slider" />
+          <div class="toolbar">
+            <button id="btn-ed-trim" class="btn btn-sm">✂ 剪除后 1 秒</button>
+            <button id="btn-ed-zoom" class="btn btn-sm">🔍 添加 2x 缩放</button>
+            <button id="btn-ed-speed" class="btn btn-sm">⏩ 添加 2x 变速</button>
+            <button id="btn-ed-caption" class="btn btn-sm">💬 添加字幕</button>
+            <button id="btn-ed-undo" class="btn btn-sm">↩ 撤销</button>
+            <button id="btn-ed-redo" class="btn btn-sm">↪ 重做</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>剪映规格导出 (自动切回高清原片)</h3>
+          <label class="field">
+            <span>导出预设</span>
+            <select id="ed-export-preset"></select>
+          </label>
+          <label class="checkbox-row">
+            <input id="ed-export-srt" type="checkbox" checked />
+            <span>同步导出 SRT 字幕外挂文件</span>
+          </label>
+          <button id="btn-ed-export" class="btn btn-primary full-width">🚀 开始高速导出</button>
+          <pre id="ed-export-report" class="code-box">等待导出...</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Cache, Distributed Storage & AI Agent Tools -->
+    <section id="tab-storage" class="panel">
+      <div class="section-head">
+        <h2>多级缓存优化 · BLAKE3 分布式内容寻址存储 · 外部 AI Agent MCP</h2>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>1. L1 RAM + L2 NVMe mmap 缓存与代理池</h3>
+          <pre id="st-cache-json" class="code-box">加载中...</pre>
+          <div class="btn-row">
+            <button id="btn-st-refresh" class="btn">🔄 刷新统计</button>
+            <button id="btn-st-clear" class="btn btn-danger">🧹 清空帧与代理缓存</button>
+            <button id="btn-st-bench" class="btn btn-accent">⚡ 运行真实硬件跑分</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>2. 分布式内容寻址存储 (Local / NAS / LAN Peer / S3 / WebDAV)</h3>
+          <div class="row-2">
+            <input id="st-bind" type="text" value="127.0.0.1:9876" placeholder="LAN 监听地址" />
+            <button id="btn-st-lan" class="btn btn-primary">▶ 启动本地 LAN 节点</button>
+          </div>
+          <div class="row-2" style="margin-top:8px">
+            <input id="st-peer" type="text" placeholder="远端 Peer URL (如 http://192.168.1.5:9876)" />
+            <input id="st-file" type="text" placeholder="要分块去重同步的文件路径" />
+          </div>
+          <div class="btn-row">
+            <button id="btn-st-sync" class="btn btn-accent">☁ BLAKE3 分块去重同步</button>
+            <button id="btn-st-gc" class="btn">🗑 孤立块垃圾回收 (GC)</button>
+          </div>
+          <pre id="st-sync-out" class="code-box">分布式节点就绪。</pre>
+        </div>
+      </div>
+      <div class="card" style="margin-top:12px">
+        <h3>3. 外部 AI Agent Tools / MCP Server 接入 (Claude Code / Cursor / Codex / Antigravity)</h3>
+        <pre class="code-box">{
+  "mcpServers": {
+    "recordly": {
+      "command": "recordly",
+      "args": ["mcp"]
+    }
+  }
+}
+# 导出 18 个工具的 JSON Schema (支持 mcp / openai / anthropic / gemini):
+recordly tools schema --format openai</pre>
+      </div>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

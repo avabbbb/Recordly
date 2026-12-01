@@ -1,0 +1,28 @@
+[package]
+name = "recordly-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "recordly"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+dirs.workspace = true
+image.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+recordly-core.workspace = true
+recordly-cache.workspace = true
+recordly-proxy.workspace = true
+recordly-snip.workspace = true
+recordly-capture.workspace = true
+recordly-editor.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

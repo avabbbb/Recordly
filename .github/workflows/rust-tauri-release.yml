@@ -1,0 +1,132 @@
+name: Build & Package Recordly-RS (Tauri v2 + Agent CLI)
+
+on:
+  push:
+    branches:
+      - feat/rust-rewrite
+      - main
+    tags:
+      - "v*-rs"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-rust-core:
+    name: Rust Unit & CLI/MCP Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install FFmpeg for proxy/recorder/editor tests
+        uses: FedericoCarboni/setup-ffmpeg@v3
+        with:
+          ffmpeg-version: release
+
+      - name: Run Rust workspace unit & E2E CLI/MCP tests
+        run: cargo test --workspace --exclude recordly-tauri
+
+  package-tauri-and-cli:
+    name: Package Tauri v2 + CLI (${{ matrix.name }})
+    needs: test-rust-core
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            cli_bin: target/release/recordly.exe
+            cli_out: recordly-windows-x64.exe
+          - name: linux-x64
+            os: ubuntu-22.04
+            cli_bin: target/release/recordly
+            cli_out: recordly-linux-x64
+          - name: macos-arm64
+            os: macos-latest
+            cli_bin: target/release/recordly
+            cli_out: recordly-macos-arm64
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux WebKitGTK & Tauri system dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install prebuilt cargo-tauri CLI (v2)
+        uses: taiki-e/install-action@cargo-tauri
+
+      - name: Build Recordly Agent CLI / MCP binary (release)
+        run: cargo build --release -p recordly-cli
+
+      - name: Build & bundle Recordly-RS Tauri v2 desktop installers
+        working-directory: src-tauri
+        run: cargo tauri build
+
+      - name: Collect release artifacts
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          cp "${{ matrix.cli_bin }}" "release-assets/${{ matrix.cli_out }}"
+          if [ -d target/release/bundle ]; then
+            find target/release/bundle -type f \( \
+              -name "*.exe" -o \
+              -name "*.msi" -o \
+              -name "*.dmg" -o \
+              -name "*.AppImage" -o \
+              -name "*.deb" -o \
+              -name "*.rpm" \
+            \) -exec cp {} release-assets/ \;
+          fi
+          if [ "${{ matrix.name }}" = "windows-x64" ] && [ -f target/release/recordly-tauri.exe ]; then
+            cp target/release/recordly-tauri.exe release-assets/Recordly-RS-portable-windows-x64.exe
+          fi
+          ls -lh release-assets/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: recordly-rs-${{ matrix.name }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: package-tauri-and-cli
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: Create / Update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v2.1.0-rs-latest' }}
+          name: "Recordly-RS v2.1.0 (Tauri v2 + Agent CLI/MCP)"
+          draft: false
+          prerelease: true
+          generate_release_notes: true
+          files: all-artifacts/*
