@@ -72,15 +72,11 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install prebuilt cargo-tauri CLI (v2)
-        uses: taiki-e/install-action@cargo-tauri
-
       - name: Build Recordly Agent CLI / MCP binary (release)
         run: cargo build --release -p recordly-cli
 
       - name: Build & bundle Recordly-RS Tauri v2 desktop installers
-        working-directory: src-tauri
-        run: cargo tauri build
+        run: npx --yes @tauri-apps/cli@2 build
 
       - name: Collect release artifacts
         shell: bash
